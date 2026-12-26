@@ -80,6 +80,26 @@ visual placeholder and cannot recover unobserved terrain.
   to the input DEM itself or one of its filesystem aliases is rejected. Allow
   space for the intermediate PNG frames beside the destination during animation.
 
+### Export a transparent elevation overlay
+
+```sh
+reliefmap render --dem docs/ridge.asc --transparent-nodata --no-furniture \
+  --resolution 800x600 --json -o overlay.png
+```
+
+The missing sample on row 5, column 7 produces exactly 10,000 transparent
+pixels. The report keeps the original sample count and adds
+`transparent_pixels`. Python callers can pass `transparent_nodata=True` to
+`render_to_file`, `render_still` or `MapScene.still`. The default stays RGB.
+
+This PNG option keeps valid zero and negative elevations opaque. A binary
+nearest-neighbour mask preserves cell boundaries. Elevations near a gap
+use bilinear interpolation renormalized over valid neighbours. The median
+still fills unsupported interiors for shading, so adjacent shadows can
+remain artificial. Very small holes may disappear when downsampling.
+The final mask clips any labels over missing samples. Use `--no-furniture`
+for overlays. GIF and MP4 exports do not accept this option.
+
 Run `python -m pip install -e '.[dev]'` and `python -m pytest -W error` for the full
 test suite. Install FFmpeg on PATH to exercise the GIF and MP4 cases.
 

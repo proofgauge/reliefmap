@@ -15,6 +15,7 @@ class ElevationGrid:
     values: np.ndarray
     filled: int
     bounds: tuple[float, float]
+    missing: np.ndarray | None = None
 
 
 def read_grid(source: str | Path | np.ndarray) -> ElevationGrid:
@@ -56,7 +57,7 @@ def read_grid(source: str | Path | np.ndarray) -> ElevationGrid:
         raise ValueError("DEM contains no valid elevation samples")
     if filled:
         values[bad] = np.median(values[~bad])
-    return ElevationGrid(values, filled, (float(values.min()), float(values.max())))
+    return ElevationGrid(values, filled, (float(values.min()), float(values.max())), bad if filled else None)
 
 
 def load_dem(path: str | Path) -> np.ndarray:

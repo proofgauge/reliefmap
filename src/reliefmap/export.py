@@ -19,6 +19,7 @@ from reliefmap.render import (
     RenderOptions,
     add_furniture,
     generate_dem,
+    masked_terrain,
     prepare_terrain,
     resample,
     shade_dem,
@@ -91,8 +92,21 @@ class MapScene:
             img = add_furniture(img, self.display_preset, opt)
         return to_uint8(img)
 
-    def still(self) -> np.ndarray:
-        return self.frame(self.options)
+    def still(self, *, transparent_nodata: bool = False) -> np.ndarray:
+        """Return RGB, or RGBA with the original invalid sample footprint hidden."""
+        if not transparent_nodata:
+            return self.frame(self.options)
+        if self.grid is None:
+            raise ValueError("Transparent NoData requires a custom DEM")
+        terrain, visible = masked_terrain(self.grid, self.width, self.height)
+        img = shade_dem(terrain, self.display_preset, self.options)
+        if self.options.furniture:
+            img = add_furniture(img, self.display_preset, self.options)
+        rgba = np.empty((self.height, self.width, 4), dtype=np.uint8)
+        rgba[..., :3] = to_uint8(img)
+        rgba[..., 3] = 255
+        rgba[~visible] = 0
+        return rgba
 
     def animation(self, frames: int, kind: str = "sun", sweep: float = 360.0) -> Iterator[np.ndarray]:
         """Yield frames of a seamless loop: rotating sun azimuth or a slow flyover pan."""
@@ -131,10 +145,11 @@ def render_still(
     width: int = 960,
     height: int = 672,
     dem: str | Path | np.ndarray | None = None,
+    transparent_nodata: bool = False,
     **opts,
 ) -> np.ndarray:
     options = RenderOptions(dem=dem, **opts)
-    return MapScene(preset, width=width, height=height, options=options).still()
+    return MapScene(preset, width=width, height=height, options=options).still(transparent_nodata=transparent_nodata)
 
 
 def _encode_mp4(seq_dir: Path, out: Path, fps: float) -> None:
@@ -169,11 +184,14 @@ def render_to_file(
     sweep: float = 360.0,
     dem: str | Path | np.ndarray | None = None,
     progress: Callable[[int, int], None] | None = None,
+    transparent_nodata: bool = False,
     **opts,
 ) -> dict:
     """Render a still (PNG) or animation (GIF/MP4) to ``output`` and return a report dict."""
     out = Path(output)
     kind = infer_format(out, fmt)
+    if transparent_nodata and (kind != "png" or dem is None):
+        raise ValueError("Transparent NoData requires a custom DEM and PNG output")
     if isinstance(dem, (str, Path)) and out.exists() and out.samefile(dem):
         raise ValueError("output must not overwrite the input DEM")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -185,7 +203,8 @@ def render_to_file(
         seq = Path(tmp)
         staged = seq / f"output.{kind}"
         if kind == "png":
-            Image.fromarray(scene.still()).save(staged, optimize=True)
+            pixels = scene.still(transparent_nodata=transparent_nodata)
+            Image.fromarray(pixels).save(staged, optimize=True)
             frames = 1
         else:
             _require_ffmpeg()
@@ -219,6 +238,8 @@ def render_to_file(
         "resolution": f"{width}x{height}",
         "seconds": round(time.perf_counter() - started, 3),
     }
+    if transparent_nodata:
+        report["transparent_pixels"] = int(np.count_nonzero(pixels[..., 3] == 0))
     if scene.grid is not None:
         report["dem"] = {
             "rows": scene.grid.values.shape[0],

@@ -36,6 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--sun-altitude", type=float, default=None, help="sun altitude above the horizon, degrees")
     r.add_argument("--contour-interval", type=float, default=None, help="minor contour interval in metres")
     r.add_argument("--exaggeration", type=float, default=None, help="vertical exaggeration multiplier (default 1.0)")
+    r.add_argument("--transparent-nodata", action="store_true",
+                   help="hide missing DEM cells in a transparent PNG overlay")
     r.add_argument("--no-contours", action="store_true", help="hide contour lines")
     r.add_argument("--no-furniture", action="store_true", help="hide neatline, title cartouche, north arrow and legend")
     r.add_argument("--animation", choices=("sun", "flyover"), default="sun", help="animation style for GIF/MP4")
@@ -109,13 +111,16 @@ def main(argv: list[str] | None = None) -> int:
                 animation=args.animation,
                 sweep=args.sweep,
                 dem=args.dem,
+                transparent_nodata=args.transparent_nodata,
                 progress=progress if args.progress else None,
                 **render_options(args),
             )
             if args.json:
                 print(json.dumps(report, indent=2))
             else:
-                if "dem" in report and report["dem"]["filled_samples"]:
+                if args.transparent_nodata:
+                    print(f"reliefmap: {report['transparent_pixels']} transparent pixels", file=sys.stderr)
+                elif "dem" in report and report["dem"]["filled_samples"]:
                     count = report["dem"]["filled_samples"]
                     print(f"reliefmap: filled {count} missing samples with the median", file=sys.stderr)
                 plural = "s" if report["frames"] != 1 else ""

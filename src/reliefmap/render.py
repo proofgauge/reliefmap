@@ -68,6 +68,30 @@ def resample(dem: np.ndarray, width: int, height: int) -> np.ndarray:
     return np.clip(lo + scaled * (hi - lo), lo, hi)
 
 
+def masked_terrain(grid: ElevationGrid, width: int, height: int) -> tuple[np.ndarray, np.ndarray]:
+    """Resample valid heights separately from their binary coverage mask."""
+    if grid.missing is None:
+        return resample(grid.values, width, height), np.ones((height, width), dtype=bool)
+    size = (width, height)
+    weights = Image.fromarray((~grid.missing).astype(np.float32))
+    visible = np.asarray(weights.resize(size, Image.Resampling.NEAREST), dtype=bool)
+    lo, hi = grid.bounds
+    if hi == lo:
+        return np.full((height, width), lo), visible
+    # Interpolate weighted heights, then renormalize. A placeholder median
+    # must not pull a valid coastline up toward an inland plateau.
+    relative = (grid.values - lo) / (hi - lo)
+    relative[grid.missing] = 0
+    weighted = Image.fromarray(relative.astype(np.float32))
+    numerator = np.asarray(weighted.resize(size, Image.Resampling.BILINEAR), dtype=float)
+    support = np.asarray(weights.resize(size, Image.Resampling.BILINEAR), dtype=float)
+    ratio = np.divide(numerator, support, out=np.zeros_like(numerator), where=support > 0)
+    # Interior voids need a finite value for shading even though the final
+    # alpha channel suppresses their entire footprint.
+    ratio[support == 0] = (grid.values[grid.missing][0] - lo) / (hi - lo)
+    return np.clip(lo + (hi - lo) * ratio, lo, hi), visible
+
+
 def prepare_terrain(
     p: ReliefPreset, width: int, height: int, opt: RenderOptions
 ) -> tuple[np.ndarray, ReliefPreset, ElevationGrid | None]:
