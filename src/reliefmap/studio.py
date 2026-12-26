@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import tempfile
 import threading
 import webbrowser
-from collections import OrderedDict
+from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-import numpy as np
 from PIL import Image
 
 from reliefmap.export import MapScene, render_to_file
@@ -116,15 +116,16 @@ _STUDIO_HTML = r"""<!doctype html>
       <div class="hud"><span class="chip" id="chip">SWISS-ALPS</span></div>
       <div class="busy" id="busy">rendering…</div>
     </div>
+    <button class="btn" id="retry" hidden>Preview failed — retry</button>
     <p class="desc" id="desc"></p>
     <div class="panel export">
       <div class="control"><label for="fmt">Format</label><select id="fmt"><option>png</option><option>gif</option><option>mp4</option></select></div>
       <div class="control"><label for="res">Resolution</label><select id="res"><option>960x672</option><option selected>1280x896</option><option>1920x1344</option><option>640x448</option></select></div>
       <div class="control"><label for="anim">Animation</label><select id="anim"><option value="sun">sun sweep</option><option value="flyover">flyover</option></select></div>
       <div class="control"><label for="dur">GIF / MP4 seconds</label><input type="number" id="dur" value="4" min="1" max="20" step="1"></div>
-      <button class="btn primary" id="export">Export</button>
+      <button class="btn primary" id="export" disabled>Export</button>
     </div>
-    <div class="status" id="status"></div>
+    <div class="status" id="status" role="status"></div>
   </section>
 </main>
 <script>
@@ -156,21 +157,50 @@ function labels() {
   $("civ").textContent = ciValue();
   $("exv").textContent = Number($("ex").value).toFixed(2) + "×";
 }
-function refresh(small) {
-  labels();
-  const my = ++seq;
-  $("busy").classList.add("on");
+let rendering = false, pending = null;
+function startPreview() {
+  if (rendering || !pending) return;
+  const job = pending;
+  pending = null;
+  rendering = true;
   const img = new Image();
-  img.onload = () => { if (my === seq) { $("view").src = img.src; if (!small) $("busy").classList.remove("on"); } };
-  img.onerror = () => { $("busy").classList.remove("on"); $("status").textContent = "preview failed"; };
-  img.src = "/api/frame?" + params(small).toString() + "&_=" + my;
+  function finish(ok) {
+    rendering = false;
+    if (!pending) {
+      if (ok) {
+        img.id = "view";
+        img.alt = job.title;
+        img.onload = img.onerror = null;
+        $("view").replaceWith(img);
+      }
+      if (!job.small) {
+        $("busy").classList.remove("on");
+        $("retry").hidden = ok;
+      }
+    }
+    startPreview();
+  }
+  img.onload = () => finish(true);
+  img.onerror = () => finish(false);
+  img.src = job.src;
+}
+function refresh(small) {
+  clearTimeout(timer);
+  labels();
+  $("busy").classList.add("on");
+  $("retry").hidden = true;
+  pending = {
+    small,
+    title: preset + " shaded relief",
+    src: "/api/frame?" + params(small).toString() + "&_=" + (++seq)
+  };
+  startPreview();
 }
 function schedule() {
-  labels();
-  clearTimeout(timer);
   refresh(true);
   timer = setTimeout(() => refresh(false), 350);
 }
+$("retry").onclick = () => refresh(false);
 function selectPreset(name) {
   preset = name;
   const p = meta.presets.find(p => p.name === name);
@@ -182,7 +212,9 @@ function selectPreset(name) {
   refresh(false);
 }
 async function boot() {
-  meta = await (await fetch("/api/meta")).json();
+  const response = await fetch("/api/meta");
+  if (!response.ok) throw new Error("Could not load the preset list.");
+  meta = await response.json();
   const list = $("plist");
   meta.presets.forEach((p, i) => {
     const b = document.createElement("button");
@@ -195,6 +227,7 @@ async function boot() {
   ["seed", "contours", "furniture"].forEach(id => $(id).addEventListener("change", () => refresh(false)));
   $("reseed").onclick = () => { $("seed").value = Math.floor(Math.random() * 100000); refresh(false); };
   selectPreset(preset);
+  $("export").disabled = false;
 }
 $("export").onclick = async () => {
   const btn = $("export"); btn.disabled = true;
@@ -208,7 +241,8 @@ $("export").onclick = async () => {
     const blob = await res.blob();
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = "reliefmap-" + preset + "." + body.format;
+    a.download = "reliefmap-" + body.preset + "." + body.format;
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
     a.click();
     $("status").textContent = "exported " + a.download;
   } catch (e) {
@@ -216,7 +250,7 @@ $("export").onclick = async () => {
   }
   btn.disabled = false;
 };
-boot();
+boot().catch(() => { $("status").textContent = "Could not load the preset list. Reload to try again."; });
 </script>
 </body>
 </html>
@@ -235,7 +269,23 @@ def _float(q: dict, key: str) -> float | None:
     v = v[0] if isinstance(v, list) else v
     if v in ("", "null", "None"):
         return None
-    return float(v)
+    value = float(v)
+    if not math.isfinite(value):
+        raise ValueError(f"{key} must be finite")
+    return value
+
+
+def _seed(q: dict) -> int | None:
+    raw = _one(q, "seed", "").strip()
+    if raw in ("", "null", "None"):
+        return None
+    # Avoid routing integer seeds through a float, which loses bits above 2**53.
+    if raw.removeprefix("+").removeprefix("-").isdecimal():
+        return int(raw)
+    value = _float(q, "seed")
+    if value is None or not value.is_integer():
+        raise ValueError("seed must be an integer")
+    return int(value)
 
 
 def parse_request(q: dict) -> tuple[str, RenderOptions, dict]:
@@ -247,9 +297,8 @@ def parse_request(q: dict) -> tuple[str, RenderOptions, dict]:
     alt = _float(q, "altitude")
     ci = _float(q, "contour")
     ex = _float(q, "exaggeration")
-    seed = _float(q, "seed")
     options = RenderOptions(
-        seed=int(seed) if seed is not None else None,
+        seed=_seed(q),
         sun_azimuth=None if az is None else az % 360.0,
         sun_altitude=None if alt is None else max(5.0, min(alt, 89.0)),
         contour_interval=None if ci is None else max(ci, 1e-3),
@@ -284,29 +333,21 @@ def meta() -> dict:
     }
 
 
-_DEM_CACHE: OrderedDict[tuple, np.ndarray] = OrderedDict()
-_CACHE_LIMIT = 12
-
-
-def _cached_dem(preset: str, seed: int | None, w: int, h: int) -> np.ndarray:
-    key = (preset, seed, w, h)
-    if key in _DEM_CACHE:
-        _DEM_CACHE.move_to_end(key)
-        return _DEM_CACHE[key]
-    dem = MapScene(preset, width=w, height=h, options=RenderOptions(seed=seed)).dem
-    _DEM_CACHE[key] = dem
-    while len(_DEM_CACHE) > _CACHE_LIMIT:
-        _DEM_CACHE.popitem(last=False)
-    return dem
+@lru_cache(maxsize=12)
+def _cached_scene(preset: str, seed: int, width: int, height: int) -> MapScene:
+    """Cache only built-in terrain, independent of lighting and decoration."""
+    scene = MapScene(preset, width=width, height=height, options=RenderOptions(seed=seed))
+    scene.dem.setflags(write=False)
+    return scene
 
 
 def render_preview_png(q: dict) -> bytes:
     preset, options, s = parse_request(q)
     w, h = (450, 315) if s["small"] else (PREVIEW_W, PREVIEW_H)
-    scene = MapScene(preset, width=w, height=h, options=options)
-    scene.dem = _cached_dem(preset, options.seed, w, h)
+    seed = PRESETS[preset].seed if options.seed is None else options.seed
+    scene = _cached_scene(preset, seed, w, h)
     buf = io.BytesIO()
-    Image.fromarray(scene.still()).save(buf, "PNG")
+    Image.fromarray(scene.frame(options)).save(buf, "PNG")
     return buf.getvalue()
 
 

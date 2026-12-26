@@ -1,12 +1,15 @@
 // Run against an already started local Studio. Playwright is a test-only dependency.
 const assert = require("node:assert/strict");
-const { chromium } = require("playwright");
+const { chromium, firefox, webkit } = require("playwright");
 
 async function main() {
   const root = new URL(process.argv[2]);
   assert.equal(root.protocol, "http:");
   assert.equal(root.hostname, "127.0.0.1");
-  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH});
+  const engine = process.env.STUDIO_BROWSER || "chromium";
+  const type = { chromium, firefox, webkit }[engine];
+  assert.ok([chromium, firefox, webkit].includes(type));
+  const browser = await type.launch(type === chromium ? {executablePath:process.env.CHROMIUM_PATH} : {});
   try {
     const page = await browser.newPage();
     const errors = [];
@@ -46,10 +49,79 @@ async function main() {
     assert.ok(schemes.length > 0, "Expected a native menu");
     assert.ok(schemes.every(s => s.split(" ").includes("dark")),
       "Use a dark native menu background with the light Studio text");
+    await checkPreviewQueue(page);
+    assert.deepEqual(errors, []);
     console.log("Studio passed at eight widths");
   } finally {
     await browser.close();
   }
+}
+
+// Hold one request open and send a burst of slider input while it is rendering.
+async function checkPreviewQueue(page) {
+  let release,started,beginExport,releaseExport;
+  const wait = new Promise(resolve => { release = resolve; });
+  const ready = new Promise(resolve => { started = resolve; });
+  const exporting = new Promise(resolve => { beginExport = resolve; });
+  const holdExport = new Promise(resolve => { releaseExport = resolve; });
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
+  const frames = [];
+  let failNext = false;
+  await page.route("**/api/frame?*", async route => {
+    frames.push(new URL(route.request().url()).searchParams);
+    if (frames.length === 1) {
+      started();
+      await wait;
+      return route.abort();
+    }
+    if (failNext) {
+      failNext = false;
+      return route.abort();
+    }
+    await route.fulfill({contentType: "image/png", body: png});
+  });
+  await page.route("**/api/export", async route => {
+    beginExport(route.request().postDataJSON());
+    await holdExport;
+    await route.fulfill({contentType:"image/png", body:png});
+  });
+  await page.reload({waitUntil:"domcontentloaded"});
+  await ready;
+  await page.evaluate(() => {
+    const slider = document.getElementById("az");
+    for (let i = 0; i < 50; i++) {
+      slider.value = 110 + i;
+      slider.dispatchEvent(new Event("input", {bubbles:true}));
+    }
+  });
+  // Observe a complete debounce interval before releasing the superseded request.
+  await page.waitForTimeout(550);
+  const count = frames.length;
+  release();
+  assert.equal(count, 1, "Slider changes must wait for the in-flight request");
+  await page.waitForFunction(() => document.querySelector("#view").naturalWidth === 1);
+  assert.equal(frames.length, 2);
+  assert.equal(frames[1].get("azimuth"), "159");
+  assert.equal(frames[1].has("small"), false);
+  assert.equal(await page.locator("#retry").isVisible(), false);
+  failNext = true;
+  await page.locator("#contours").click();
+  await page.locator("#retry").click();
+  await page.waitForFunction(() => !document.querySelector("#busy").classList.contains("on"));
+  assert.equal(frames.length, 4);
+  assert.equal(frames[3].get("azimuth"), "159");
+  assert.equal(frames[3].get("contours"), "0");
+  await page.evaluate(() => {
+    HTMLAnchorElement.prototype.click = function() { window.savedFilename = this.download; };
+  });
+  await page.click("#export");
+  const body = await exporting;
+  await page.click('[data-name="caldera-lake"]');
+  releaseExport();
+  await page.waitForFunction(() => !!window.savedFilename);
+  assert.equal(await page.evaluate(() => window.savedFilename), "reliefmap-" + body.preset + ".png");
+  assert.equal(body.preset, "swiss-alps");
+  console.log("Slow preview, 50 slider inputs, retry and export snapshot passed");
 }
 
 main().catch(error => {

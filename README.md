@@ -159,6 +159,17 @@ reliefmap studio --port 8765 --open
 
 Open <http://127.0.0.1:8765/>: pick a terrain, drag the sun azimuth / altitude, contour interval and exaggeration sliders, toggle contours and furniture, preview live, and export PNG, GIF (sun sweep or flyover) or MP4.
 
+Studio keeps up to twelve prepared terrains in memory, keyed by preset, seed and
+preview dimensions. Changing light, contours or labels reuses that terrain.
+While one preview is rendering, newer input replaces the pending request. An
+older result cannot overwrite a newer view. Use **Preview failed — retry** to
+repeat a failed render with the current controls. Export captures the selected
+preset and uses that name even if you switch maps before the file is ready.
+
+Run `python -m pytest -q tests/test_preview_cache.py` to check terrain reuse
+and rendering parity. The browser check below also exercises a delayed request,
+a burst of slider input, retry and a preset change during export.
+
 ## License
 
 MIT © 2026 proofgauge
