@@ -121,7 +121,7 @@ def test_ascii_grid_dem(tmp_path):
 
 def test_geotiff_dem(tmp_path):
     path = tmp_path / "dem.tif"
-    Image.fromarray(generate_dem("swiss-alps", 40, 30).astype(np.float32), mode="F").save(path)
+    Image.fromarray(generate_dem("swiss-alps", 40, 30).astype(np.float32)).save(path)
     assert load_dem(path).shape == (30, 40)
 
 

@@ -13,13 +13,13 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from reliefmap.elevation import read_grid
 from reliefmap.presets import ReliefPreset, get_preset
 from reliefmap.render import (
     RenderOptions,
-    _effective_preset,
     add_furniture,
     generate_dem,
-    load_dem,
+    prepare_terrain,
     resample,
     shade_dem,
     to_uint8,
@@ -59,11 +59,8 @@ def check_size(width: int, height: int) -> None:
 
 
 def resolve_dem(dem: str | Path | np.ndarray | None) -> np.ndarray | None:
-    if dem is None:
-        return None
-    if isinstance(dem, np.ndarray):
-        return dem
-    return load_dem(dem)
+    """Resolve an optional DEM using the same validation as the renderer."""
+    return None if dem is None else read_grid(dem).values
 
 
 class MapScene:
@@ -82,17 +79,14 @@ class MapScene:
         self.width = width
         self.height = height
         self.options = options or RenderOptions()
-        dem = resolve_dem(self.options.dem)
-        if dem is not None:
-            self.dem = resample(np.asarray(dem, dtype=np.float64), width, height)
-            self.options = replace(self.options, dem=dem)
-        else:
-            self.dem = generate_dem(self.preset, width, height, self.options.seed)
-        self.display_preset = _effective_preset(self.preset, self.options)
+        self.dem, self.display_preset, self.grid = prepare_terrain(
+            self.preset, width, height, self.options
+        )
 
     def frame(self, options: RenderOptions | None = None) -> np.ndarray:
-        opt = options or self.options
-        img = shade_dem(self.dem, self.preset, replace(opt, dem=None))
+        # The scene owns the prepared terrain even when a frame overrides its lighting.
+        opt = self.options if options is None else replace(options, dem=self.options.dem)
+        img = shade_dem(self.dem, self.display_preset, replace(opt, dem=None))
         if opt.furniture:
             img = add_furniture(img, self.display_preset, opt)
         return to_uint8(img)
@@ -115,8 +109,8 @@ class MapScene:
         # flyover: pan a window across a larger DEM while the sun swings gently
         big_w = int(self.width * 1.5)
         big_h = int(self.height * 1.5)
-        if self.options.dem is not None:
-            big = resample(np.asarray(self.options.dem, dtype=np.float64), big_w, big_h)
+        if self.grid is not None:
+            big = resample(self.grid.values, big_w, big_h)
         else:
             big = generate_dem(self.preset, big_w, big_h, self.options.seed)
         for i in range(frames):
@@ -125,7 +119,7 @@ class MapScene:
             oy = int(round((big_h - self.height) * (0.5 + 0.5 * np.sin(ph))))
             crop = big[oy : oy + self.height, ox : ox + self.width]
             az = (base_az + 40.0 * np.sin(ph)) % 360.0
-            img = shade_dem(crop, self.preset, replace(self.options, sun_azimuth=az, dem=None))
+            img = shade_dem(crop, self.display_preset, replace(self.options, sun_azimuth=az, dem=None))
             if self.options.furniture:
                 img = add_furniture(img, self.display_preset, self.options)
             yield to_uint8(img)
@@ -139,7 +133,7 @@ def render_still(
     dem: str | Path | np.ndarray | None = None,
     **opts,
 ) -> np.ndarray:
-    options = RenderOptions(dem=resolve_dem(dem), **opts)
+    options = RenderOptions(dem=dem, **opts)
     return MapScene(preset, width=width, height=height, options=options).still()
 
 
@@ -180,34 +174,44 @@ def render_to_file(
     """Render a still (PNG) or animation (GIF/MP4) to ``output`` and return a report dict."""
     out = Path(output)
     kind = infer_format(out, fmt)
+    if isinstance(dem, (str, Path)) and out.exists() and out.samefile(dem):
+        raise ValueError("output must not overwrite the input DEM")
     out.parent.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
-    options = RenderOptions(dem=resolve_dem(dem), **opts)
+    options = RenderOptions(dem=dem, **opts)
     scene = MapScene(preset, width=width, height=height, options=options)
-    if kind == "png":
-        Image.fromarray(scene.still()).save(out, optimize=True)
-        frames = 1
-    else:
-        _require_ffmpeg()
-        if duration <= 0 or fps <= 0:
-            raise ValueError("duration and fps must be positive")
-        n = max(2, int(round(duration * fps)))
-        frames = 0
-        with tempfile.TemporaryDirectory(prefix="reliefmap-") as tmp:
-            seq = Path(tmp)
+    # Publish only a complete render. Keep the staged file on the destination filesystem.
+    with tempfile.TemporaryDirectory(prefix=".reliefmap-", dir=out.parent) as tmp:
+        seq = Path(tmp)
+        staged = seq / f"output.{kind}"
+        if kind == "png":
+            Image.fromarray(scene.still()).save(staged, optimize=True)
+            frames = 1
+        else:
+            _require_ffmpeg()
+            if not np.isfinite([duration, fps, sweep, duration * fps]).all():
+                raise ValueError("duration, fps and sweep must be finite")
+            if duration <= 0 or fps <= 0:
+                raise ValueError("duration and fps must be positive")
+            n = max(2, int(round(duration * fps)))
+            frames = 0
             for i, frame in enumerate(scene.animation(n, animation, sweep)):
                 Image.fromarray(frame).save(seq / f"frame_{i:05d}.png", compress_level=1)
                 frames += 1
                 if progress is not None:
                     progress(frames, n)
-            if kind == "mp4":
-                _encode_mp4(seq, out, fps)
-            else:
-                _encode_gif(seq, out, fps)
+            encode = _encode_mp4 if kind == "mp4" else _encode_gif
+            try:
+                encode(seq, staged, fps)
+            except subprocess.CalledProcessError as error:
+                raise RuntimeError(f"ffmpeg failed to encode {kind} (exit {error.returncode})") from error
+        if not staged.stat().st_size:
+            raise RuntimeError("render produced an empty file")
+        staged.replace(out)
     name = preset if isinstance(preset, str) else preset.name
     if options.dem is not None and isinstance(dem, (str, Path)):
         name = f"{name} (DEM {Path(dem).name})"
-    return {
+    report = {
         "preset": name,
         "output": str(out),
         "format": kind,
@@ -215,3 +219,11 @@ def render_to_file(
         "resolution": f"{width}x{height}",
         "seconds": round(time.perf_counter() - started, 3),
     }
+    if scene.grid is not None:
+        report["dem"] = {
+            "rows": scene.grid.values.shape[0],
+            "columns": scene.grid.values.shape[1],
+            "range_m": list(scene.grid.bounds),
+            "filled_samples": scene.grid.filled,
+        }
+    return report

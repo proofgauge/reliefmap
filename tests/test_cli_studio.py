@@ -50,7 +50,8 @@ def test_cli_render_png(tmp_path, capsys):
     assert main(["render", "-p", "grand-canyon", "-o", str(out), "--resolution", "160x112", "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["frames"] == 1 and report["format"] == "png"
-    assert Image.open(out).size == (160, 112)
+    with Image.open(out) as img:
+        assert img.size == (160, 112)
 
 
 def test_cli_render_with_options(tmp_path):
@@ -66,7 +67,8 @@ def test_cli_render_custom_dem(tmp_path):
     np.save(dem, np.random.default_rng(1).random((30, 40)) * 100)
     out = tmp_path / "m.png"
     assert main(["render", "--dem", str(dem), "-o", str(out), "--resolution", "120x90"]) == 0
-    assert Image.open(out).size == (120, 90)
+    with Image.open(out) as img:
+        assert img.size == (120, 90)
 
 
 def test_cli_errors(tmp_path, capsys):
@@ -84,7 +86,8 @@ def test_cli_gif_and_mp4(tmp_path):
     assert main(["render", "-p", "fjord-archipelago", "-o", str(mp4), "--resolution", "128x90",
                  "--duration", "0.5", "--fps", "6", "--animation", "flyover"]) == 0
     assert gif.stat().st_size > 0 and mp4.stat().st_size > 0
-    assert getattr(Image.open(gif), "n_frames", 1) >= 2
+    with Image.open(gif) as img:
+        assert getattr(img, "n_frames", 1) >= 2
 
 
 def test_cli_dem_export(tmp_path):
@@ -101,7 +104,8 @@ def test_cli_list(capsys):
 def test_cli_sheet(tmp_path):
     out = tmp_path / "sheet.png"
     assert main(["sheet", "-o", str(out), "--cell-width", "160"]) == 0
-    assert Image.open(out).size[0] > 480
+    with Image.open(out) as img:
+        assert img.size[0] > 480
 
 
 def test_sheet_rejects_tiny_cells(tmp_path):
@@ -144,28 +148,37 @@ def test_studio_export_gif():
     assert data[:3] == b"GIF" and ctype == "image/gif"
 
 
+def _read_response(request):
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return response.read()
+
+
 def test_studio_http_endpoints():
     server = create_studio_server("127.0.0.1", 0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
     try:
-        html = urllib.request.urlopen(base + "/").read().decode()
+        html = _read_response(base + "/").decode()
         assert "reliefmap studio" in html
-        m = json.loads(urllib.request.urlopen(base + "/api/meta").read())
+        m = json.loads(_read_response(base + "/api/meta"))
         assert len(m["presets"]) == 6
-        png = urllib.request.urlopen(base + "/api/frame?preset=swiss-alps&small=1&azimuth=200").read()
+        png = _read_response(base + "/api/frame?preset=swiss-alps&small=1&azimuth=200")
         assert png[:4] == b"\x89PNG"
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(base + "/api/frame?preset=nope")
-        assert e.value.code == 400
+        with e.value as error:
+            assert error.code == 400
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(base + "/missing")
-        assert e.value.code == 404
+        with e.value as error:
+            assert error.code == 404
         req = urllib.request.Request(base + "/api/export", data=json.dumps(
             {"preset": "grand-canyon", "format": "png", "resolution": "160x112"}).encode(),
             headers={"Content-Type": "application/json"}, method="POST")
-        assert urllib.request.urlopen(req).read()[:4] == b"\x89PNG"
+        assert _read_response(req)[:4] == b"\x89PNG"
     finally:
         server.shutdown()
         server.server_close()
+        thread.join(timeout=5)
+        assert not thread.is_alive()

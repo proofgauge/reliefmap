@@ -8,6 +8,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from reliefmap.elevation import ElevationGrid, read_grid
+from reliefmap.elevation import load_dem as load_dem
 from reliefmap.presets import ReliefPreset, get_preset
 from reliefmap.shading import (
     ambient_occlusion,
@@ -50,72 +52,31 @@ class RenderOptions:
     exaggeration: float | None = None
     show_contours: bool = True
     furniture: bool = True
-    dem: np.ndarray | None = None
-
-
-def load_dem(path: str | Path) -> np.ndarray:
-    """Load a heightfield from .npy, ESRI ASCII grid (.asc/.txt) or GeoTIFF (.tif/.tiff)."""
-    p = Path(path)
-    if not p.exists():
-        raise FileNotFoundError(f"DEM not found: {p}")
-    suffix = p.suffix.lower()
-    if suffix == ".npy":
-        arr = np.load(p)
-    elif suffix in (".asc", ".txt", ".grd"):
-        arr = _read_ascii_grid(p)
-    elif suffix in (".tif", ".tiff"):
-        arr = np.asarray(Image.open(p), dtype=np.float64)
-    else:
-        raise ValueError(f"unsupported DEM format {suffix!r}; use .npy, .asc or .tif")
-    arr = np.asarray(arr, dtype=np.float64)
-    if arr.ndim == 3:
-        arr = arr[..., 0]
-    if arr.ndim != 2 or min(arr.shape) < 2:
-        raise ValueError("DEM must be a 2-D array of at least 2x2 samples")
-    bad = ~np.isfinite(arr) | (arr <= -9999)
-    if bad.all():
-        raise ValueError("DEM contains no valid elevation samples")
-    if bad.any():
-        arr = np.where(bad, np.nanmedian(arr[~bad]), arr)
-    return arr
-
-
-def _read_ascii_grid(p: Path) -> np.ndarray:
-    header: dict[str, float] = {}
-    with p.open() as fh:
-        lines = fh.read().splitlines()
-    idx = 0
-    while idx < len(lines):
-        parts = lines[idx].split()
-        if len(parts) == 2 and not _is_number(parts[0]):
-            header[parts[0].lower()] = float(parts[1])
-            idx += 1
-        else:
-            break
-    if "ncols" not in header or "nrows" not in header:
-        raise ValueError("ASCII grid header must define ncols and nrows")
-    ncols, nrows = int(header["ncols"]), int(header["nrows"])
-    values = np.fromstring(" ".join(lines[idx:]), sep=" ")
-    if values.size != ncols * nrows:
-        raise ValueError(f"ASCII grid expected {ncols * nrows} values, found {values.size}")
-    arr = values.reshape(nrows, ncols)
-    nodata = header.get("nodata_value")
-    if nodata is not None:
-        arr = np.where(arr == nodata, np.nan, arr)
-    return arr
-
-
-def _is_number(token: str) -> bool:
-    try:
-        float(token)
-        return True
-    except ValueError:
-        return False
+    dem: str | Path | np.ndarray | None = None
 
 
 def resample(dem: np.ndarray, width: int, height: int) -> np.ndarray:
-    img = Image.fromarray(dem.astype(np.float32), mode="F")
-    return np.asarray(img.resize((width, height), Image.BICUBIC), dtype=np.float64)
+    """Bilinear interpolation cannot invent new peaks or ocean trenches."""
+    if dem.shape == (height, width):
+        return dem
+    lo, hi = float(dem.min()), float(dem.max())
+    if hi == lo:
+        return np.full((height, width), lo, dtype=np.float64)
+    # Work in relative heights to preserve small variations on high plateaux.
+    img = Image.fromarray(((dem - lo) / (hi - lo)).astype(np.float32))
+    scaled = np.asarray(img.resize((width, height), Image.Resampling.BILINEAR), dtype=np.float64)
+    return np.clip(lo + scaled * (hi - lo), lo, hi)
+
+
+def prepare_terrain(
+    p: ReliefPreset, width: int, height: int, opt: RenderOptions
+) -> tuple[np.ndarray, ReliefPreset, ElevationGrid | None]:
+    """Use the same input elevation range for lighting, legends and every animation frame."""
+    if opt.dem is None:
+        return generate_dem(p, width, height, opt.seed), p, None
+    grid = read_grid(opt.dem)
+    style = replace(p, title="Custom DEM", elevation_range=grid.bounds)
+    return resample(grid.values, width, height), style, grid
 
 
 def generate_dem(preset: str | ReliefPreset, width: int, height: int, seed: int | None = None) -> np.ndarray:
@@ -141,15 +102,7 @@ def render_map(
     opt = options or RenderOptions()
     if overrides:
         opt = replace(opt, **overrides)
-    p = get_preset(preset)
-    if opt.dem is not None:
-        dem = resample(np.asarray(opt.dem, dtype=np.float64), width, height)
-        lo, hi = np.percentile(dem, 0.5), np.percentile(dem, 99.8)
-        if hi - lo < 1e-9:
-            hi = lo + 1.0
-        p = replace(p, elevation_range=(float(dem.min()), float(dem.max())))
-    else:
-        dem = generate_dem(p, width, height, opt.seed)
+    dem, p, _ = prepare_terrain(get_preset(preset), width, height, opt)
     return shade_dem(dem, p, opt)
 
 
@@ -160,6 +113,8 @@ def shade_dem(dem: np.ndarray, p: ReliefPreset, opt: RenderOptions | None = None
     alt = p.sun_altitude if opt.sun_altitude is None else float(opt.sun_altitude)
     exag = p.exaggeration if opt.exaggeration is None else float(opt.exaggeration)
     interval = p.contour_interval if opt.contour_interval is None else float(opt.contour_interval)
+    if not np.isfinite([az, alt, exag, interval]).all():
+        raise ValueError("lighting and relief parameters must be finite")
     if interval <= 0:
         raise ValueError("contour interval must be positive")
     if exag <= 0:
@@ -168,7 +123,7 @@ def shade_dem(dem: np.ndarray, p: ReliefPreset, opt: RenderOptions | None = None
     lo, hi = p.elevation_range
     span = max(hi - lo, 1e-6)
     relief_px = p.relief_fraction * h_px * exag
-    z = dem * (relief_px / span)  # elevation expressed in pixels of vertical relief
+    z = (dem - lo) * (relief_px / span)  # relative relief in pixels
     zs = gaussian_blur(z, 0.7)
     dzdx, dzdy = horn_gradients(zs)
 
@@ -234,9 +189,9 @@ def shade_dem(dem: np.ndarray, p: ReliefPreset, opt: RenderOptions | None = None
 
 def _shoreline(dem: np.ndarray, sea: float) -> np.ndarray:
     gy, gx = np.gradient(dem)
-    grad = np.maximum(np.hypot(gx, gy), 1e-9)
-    d = np.abs(dem - sea) / grad
-    return np.clip(1.1 - d, 0.0, 1.0) * (d < 1.1)
+    grad = np.hypot(gx, gy)
+    d = np.abs(dem - sea) / np.maximum(grad, 1e-9)
+    return np.clip(1.1 - d, 0.0, 1.0) * (grad > 1e-9)
 
 
 def to_uint8(img: np.ndarray) -> np.ndarray:
@@ -254,15 +209,18 @@ def add_furniture(img: np.ndarray, p: ReliefPreset, opt: RenderOptions | None = 
     draw.rectangle([m, m, w - 1 - m, h - 1 - m], outline=ink, width=max(1, m // 4))
     draw.rectangle([m + 3, m + 3, w - 4 - m, h - 4 - m], outline=(38, 32, 26, 120), width=1)
 
-    s = max(10, int(round(h * 0.030)))
+    # Tiny previews have room for the neatline only. Size labels to both dimensions.
+    if w < 280 or h < 108:
+        return np.asarray(rgb, dtype=np.float64) / 255.0
+    s = max(10, int(round(min(h * 0.030, w / 32))))
     font = load_font(s, bold=True)
     small = load_font(max(8, int(s * 0.62)))
-    pad = m + max(6, int(h * 0.018))
+    pad = m + max(6, int(min(w, h) * 0.018))
 
     # title cartouche bottom-left
     title = p.title.upper()
     tb = draw.textbbox((0, 0), title, font=font)
-    sub = "SHADED RELIEF  ·  SWISS HILLSHADE"
+    sub = "ELEVATION  ·  METRES" if opt.dem is not None else "PROCEDURAL TERRAIN"
     sb = draw.textbbox((0, 0), sub, font=small)
     bw = max(tb[2] - tb[0], sb[2] - sb[0]) + s * 1.4
     bh = s * 2.5
@@ -272,7 +230,7 @@ def add_furniture(img: np.ndarray, p: ReliefPreset, opt: RenderOptions | None = 
     draw.text((x0 + s * 0.7, y1 - s * 0.95), sub, font=small, fill=(70, 58, 46, 230))
 
     # north arrow top-right
-    nx, ny = w - pad - s * 0.9, pad + s * 0.6
+    nx, ny = w - pad - s * 0.9, pad + s * 1.75
     L = s * 1.6
     draw.polygon([(nx, ny - L * 0.55), (nx - L * 0.28, ny + L * 0.45), (nx, ny + L * 0.2)], fill=ink)
     draw.polygon([(nx, ny - L * 0.55), (nx + L * 0.28, ny + L * 0.45), (nx, ny + L * 0.2)],
@@ -283,7 +241,18 @@ def add_furniture(img: np.ndarray, p: ReliefPreset, opt: RenderOptions | None = 
     # elevation legend bottom-right
     lo, hi = p.elevation_range
     sea = p.sea_level
-    lw, lh = s * 7.0, s * 0.55
+
+    def height_text(value: float) -> str:
+        if value.is_integer():
+            return f"{value:,.0f}"
+        return f"{value:,.3f}".rstrip("0").rstrip(".")
+
+    low, high = height_text(float(lo)), height_text(float(hi))
+    labels = [(lo, low), (hi, f"{high} {p.unit}")] if low != high else [(lo, f"{low} {p.unit}")]
+    required = sum(draw.textlength(text, font=small) for _, text in labels) + 2 * s
+    lw, lh = max(s * 7.0, required), s * 0.55
+    if x0 + bw + 2 * s + lw > w - pad:
+        return np.asarray(rgb, dtype=np.float64) / 255.0
     lx1, ly1 = w - pad, h - pad
     lx0 = lx1 - lw - s * 1.0
     ly0 = ly1 - lh - s * 1.9
@@ -296,7 +265,7 @@ def add_furniture(img: np.ndarray, p: ReliefPreset, opt: RenderOptions | None = 
         xb = lx0 + lw * (i + 1) / steps
         draw.rectangle([xa, ly0 + s * 0.9, xb + 0.5, ly0 + s * 0.9 + lh], fill=tuple(int(c * 255) for c in col))
     draw.rectangle([lx0, ly0 + s * 0.9, lx0 + lw, ly0 + s * 0.9 + lh], outline=ink, width=1)
-    for e, label in ((lo, f"{lo:,.0f}"), (hi, f"{hi:,.0f} {p.unit}")):
+    for e, label in labels:
         t = (e - lo) / max(hi - lo, 1e-9)
         tx = lx0 + lw * t
         draw.line([tx, ly0 + s * 0.9 + lh, tx, ly0 + s * 1.1 + lh], fill=ink)
@@ -317,15 +286,8 @@ def render_image(
     opt = options or RenderOptions()
     if overrides:
         opt = replace(opt, **overrides)
-    img = render_map(preset, width, height, opt)
+    dem, style, _ = prepare_terrain(get_preset(preset), width, height, opt)
+    img = shade_dem(dem, style, opt)
     if opt.furniture:
-        img = add_furniture(img, _effective_preset(preset, opt), opt)
+        img = add_furniture(img, style, opt)
     return Image.fromarray(to_uint8(img))
-
-
-def _effective_preset(preset: str | ReliefPreset, opt: RenderOptions) -> ReliefPreset:
-    p = get_preset(preset)
-    if opt.dem is not None:
-        dem = np.asarray(opt.dem, dtype=np.float64)
-        return replace(p, elevation_range=(float(np.nanmin(dem)), float(np.nanmax(dem))))
-    return p

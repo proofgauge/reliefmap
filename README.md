@@ -36,9 +36,52 @@ pip install .
 reliefmap render -p swiss-alps -o alps.png --resolution 1600x1120
 reliefmap render -p grand-canyon -o canyon.gif --resolution 640x448 --duration 4 --fps 12
 reliefmap render --dem my_dem.tif -p fjord-archipelago -o custom.png
+reliefmap render -p swiss-alps -o docs/demo.gif --resolution 480x336 --duration 4 --fps 10
 reliefmap sheet -o docs/proof-sheet.png
 reliefmap studio --open
 ```
+
+## Using your own elevations
+
+A preset selects the colours and shading style for your grid. A custom map is
+titled **Custom DEM**. Built-in landscapes are synthetic and do not represent a
+survey of the named location. The bundled Studio uses the built-in landscapes.
+
+From the repository root, try [the synthetic ridge](docs/ridge.asc).
+The first row is the north edge. One missing sample will be filled with the
+median of the other 47 values.
+
+```sh
+reliefmap render --dem docs/ridge.asc -o ridge.png --resolution 800x600 --json
+```
+
+The report includes `"dem": {"rows": 6, "columns": 8, "range_m": [400.0, 4100.0], "filled_samples": 1}`.
+The range covers the source grid, including during a flyover. If the fill count is
+large, repair the grid before drawing conclusions. Median filling produces a
+visual placeholder and cannot recover unobserved terrain.
+
+- Provide a north-up, real-valued 2D grid of at least 2×2 samples in metres.
+  The first column is west. Use the grid's original aspect ratio to avoid stretching.
+  Resizing uses bilinear interpolation. A thumbnail below 280 px wide or 108 px
+  high keeps just the border to avoid overlapping labels.
+- NumPy arrays preserve all finite depths, including −9,999 m. Mark missing samples
+  with NaN or a mask. A raw array uses its actual values even when they are very low.
+- ESRI ASCII grids accept `NODATA_value` (default −9999). A single grayscale TIFF
+  band uses the GDAL_NODATA tag when present. Colour images are rejected.
+  Masked and nonfinite samples follow the same median rule in all formats.
+- Convert geographic coordinates, rotated grids, units and vertical datums
+  upstream. This renderer reads pixel samples, fits them to the canvas and uses
+  artistic vertical relief. It does not reproject, retain geographic metadata or
+  calculate survey-grade slopes. Choose a suitable preset for the sea level.
+- Compass azimuth is clockwise from north. On a slope rising at 45° to the north,
+  a single light at 45° above the southern horizon gives intensity 1. From the
+  north it gives 0. Presets combine multiple lights to keep shadows readable.
+- PNG, GIF and MP4 renders replace existing files only after success. Rendering
+  to the input DEM itself or one of its filesystem aliases is rejected. Allow
+  space for the intermediate PNG frames beside the destination during animation.
+
+Run `python -m pip install -e '.[dev]'` and `python -m pytest -W error` for the full
+test suite. Install FFmpeg on PATH to exercise the GIF and MP4 cases.
 
 ## CLI reference
 

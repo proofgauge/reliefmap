@@ -115,6 +115,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.json:
                 print(json.dumps(report, indent=2))
             else:
+                if "dem" in report and report["dem"]["filled_samples"]:
+                    count = report["dem"]["filled_samples"]
+                    print(f"reliefmap: filled {count} missing samples with the median", file=sys.stderr)
                 plural = "s" if report["frames"] != 1 else ""
                 print(
                     f"reliefmap: {report['preset']} -> {report['output']} "
@@ -151,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
                 p = PRESETS[name]
                 print(f"  {name:<18} {p.description}")
             return 0
-    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+    except (ValueError, OSError, EOFError, RuntimeError) as exc:
         print(f"reliefmap: error: {exc}", file=sys.stderr)
         return 2
     return 1
