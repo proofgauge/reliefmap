@@ -75,6 +75,17 @@ _STUDIO_HTML = r"""<!doctype html>
   .desc { margin:14px 4px 0; color:var(--muted); font-size:13px; }
   .status { margin-top:8px; font-size:12px; color:var(--accent2); min-height:16px; }
   @media (max-width: 980px) { main { grid-template-columns: 1fr; } .export { grid-template-columns: 1fr 1fr; } }
+
+@media (max-width: 640px) {
+  header, .brand, .hud { flex-wrap: wrap; gap: 8px; }
+  header, main { padding: 12px; }
+  main { grid-template-columns: minmax(0, 1fr); }
+  .export > *, .row2 > *, input, select { min-width: 0; }
+  .status { overflow-wrap: anywhere; }
+}
+@media (max-width: 420px) {
+  .export { grid-template-columns: minmax(0, 1fr); }
+}
 </style>
 </head>
 <body>
@@ -87,12 +98,12 @@ _STUDIO_HTML = r"""<!doctype html>
     <h2>Terrain</h2>
     <div class="plist" id="plist"></div>
     <h2>Cartography</h2>
-    <div class="control"><label>Sun azimuth <strong id="azv"></strong></label><input type="range" id="az" min="0" max="360" step="1" value="315"></div>
-    <div class="control"><label>Sun altitude <strong id="altv"></strong></label><input type="range" id="alt" min="10" max="85" step="1" value="42"></div>
-    <div class="control"><label>Contour interval <strong id="civ"></strong></label><input type="range" id="ci" min="0" max="100" step="1" value="50"></div>
-    <div class="control"><label>Vertical exaggeration <strong id="exv"></strong></label><input type="range" id="ex" min="0.3" max="3" step="0.05" value="1"></div>
+    <div class="control"><label for="az">Sun azimuth <strong id="azv"></strong></label><input type="range" id="az" min="0" max="360" step="1" value="315"></div>
+    <div class="control"><label for="alt">Sun altitude <strong id="altv"></strong></label><input type="range" id="alt" min="10" max="85" step="1" value="42"></div>
+    <div class="control"><label for="ci">Contour interval <strong id="civ"></strong></label><input type="range" id="ci" min="0" max="100" step="1" value="50"></div>
+    <div class="control"><label for="ex">Vertical exaggeration <strong id="exv"></strong></label><input type="range" id="ex" min="0.3" max="3" step="0.05" value="1"></div>
     <div class="row2">
-      <div class="control"><label>Seed</label><input type="number" id="seed" value="7" step="1"></div>
+      <div class="control"><label for="seed">Seed</label><input type="number" id="seed" value="7" step="1"></div>
       <div class="control"><label>&nbsp;</label><button class="btn" id="reseed" style="width:100%">New seed</button></div>
     </div>
     <label class="check"><input type="checkbox" id="contours" checked> Contour lines</label>
@@ -106,10 +117,10 @@ _STUDIO_HTML = r"""<!doctype html>
     </div>
     <p class="desc" id="desc"></p>
     <div class="panel export">
-      <div class="control"><label>Format</label><select id="fmt"><option>png</option><option>gif</option><option>mp4</option></select></div>
-      <div class="control"><label>Resolution</label><select id="res"><option>960x672</option><option selected>1280x896</option><option>1920x1344</option><option>640x448</option></select></div>
-      <div class="control"><label>Animation</label><select id="anim"><option value="sun">sun sweep</option><option value="flyover">flyover</option></select></div>
-      <div class="control"><label>GIF / MP4 seconds</label><input type="number" id="dur" value="4" min="1" max="20" step="1"></div>
+      <div class="control"><label for="fmt">Format</label><select id="fmt"><option>png</option><option>gif</option><option>mp4</option></select></div>
+      <div class="control"><label for="res">Resolution</label><select id="res"><option>960x672</option><option selected>1280x896</option><option>1920x1344</option><option>640x448</option></select></div>
+      <div class="control"><label for="anim">Animation</label><select id="anim"><option value="sun">sun sweep</option><option value="flyover">flyover</option></select></div>
+      <div class="control"><label for="dur">GIF / MP4 seconds</label><input type="number" id="dur" value="4" min="1" max="20" step="1"></div>
       <button class="btn primary" id="export">Export</button>
     </div>
     <div class="status" id="status"></div>
