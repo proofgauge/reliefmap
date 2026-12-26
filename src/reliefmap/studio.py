@@ -29,6 +29,7 @@ _STUDIO_HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>reliefmap studio — Shaded-Relief Topographic Maps</title>
 <style>
+:root { color-scheme: dark; }
   :root { --bg:#0b0d10; --panel:#12151a; --card:#181c22; --border:#2a3038; --text:#ece7dd;
           --muted:#9a958a; --accent:#dea868; --accent2:#f3d2a4; }
   * { box-sizing:border-box; }
