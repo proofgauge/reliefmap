@@ -6,7 +6,8 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from reliefmap.export import MapScene
+from reliefmap._output import staged_output
+from reliefmap.export import MapScene, check_size
 from reliefmap.presets import PRESET_NAMES, PRESETS
 from reliefmap.render import RenderOptions
 
@@ -74,8 +75,19 @@ def build_proof_sheet(
     """Render every preset and lay the maps out as a labelled grid."""
     if cell_width < 160:
         raise ValueError("cell_width must be at least 160")
-    cw = cell_width
+    out = Path(output)
+    suffix = out.suffix.lower()
+    if Image.registered_extensions().get(suffix) not in Image.SAVE:
+        raise ValueError("proof sheet needs a writable image extension such as .png")
+    with staged_output(out, suffix) as staged:
+        canvas = _draw_sheet(cell_width, seed, columns)
+        canvas.save(staged, optimize=True)
+    return out
+
+
+def _draw_sheet(cw: int, seed: int | None, columns: int) -> Image.Image:
     ch = round(cw * 0.7)
+    check_size(cw, ch)
     cols = max(1, columns)
     names = list(PRESET_NAMES)
     rows = (len(names) + cols - 1) // cols
@@ -87,6 +99,8 @@ def build_proof_sheet(
     width = pad * 2 + cols * cw + (cols - 1) * gap
     height = header_h + rows * (ch + cap_h) + (rows - 1) * gap + footer_h
 
+    if width * height > 7680 * 4320:
+        raise ValueError("proof sheet exceeds the 7680x4320 pixel budget")
     canvas = Image.new("RGB", (width, height), BG)
     d = ImageDraw.Draw(canvas)
     s = cw / 800.0
@@ -119,7 +133,4 @@ def build_proof_sheet(
 
     foot = "proofgauge / reliefmap   ·   CPU-only procedural cartography   ·   MIT"
     d.text((pad, height - footer_h + 4 * s), foot, font=font(round(14 * s)), fill=MUTED)
-    out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out, optimize=True)
-    return out
+    return canvas

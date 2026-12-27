@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import tempfile
 import threading
 import webbrowser
-from collections import OrderedDict
+from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-import numpy as np
 from PIL import Image
 
 from reliefmap.export import MapScene, render_to_file
@@ -29,6 +29,7 @@ _STUDIO_HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>reliefmap studio — Shaded-Relief Topographic Maps</title>
 <style>
+:root { color-scheme: dark; }
   :root { --bg:#0b0d10; --panel:#12151a; --card:#181c22; --border:#2a3038; --text:#ece7dd;
           --muted:#9a958a; --accent:#dea868; --accent2:#f3d2a4; }
   * { box-sizing:border-box; }
@@ -75,6 +76,17 @@ _STUDIO_HTML = r"""<!doctype html>
   .desc { margin:14px 4px 0; color:var(--muted); font-size:13px; }
   .status { margin-top:8px; font-size:12px; color:var(--accent2); min-height:16px; }
   @media (max-width: 980px) { main { grid-template-columns: 1fr; } .export { grid-template-columns: 1fr 1fr; } }
+
+@media (max-width: 640px) {
+  header, .brand, .hud { flex-wrap: wrap; gap: 8px; }
+  header, main { padding: 12px; }
+  main { grid-template-columns: minmax(0, 1fr); }
+  .export > *, .row2 > *, input, select { min-width: 0; }
+  .status { overflow-wrap: anywhere; }
+}
+@media (max-width: 420px) {
+  .export { grid-template-columns: minmax(0, 1fr); }
+}
 </style>
 </head>
 <body>
@@ -87,12 +99,12 @@ _STUDIO_HTML = r"""<!doctype html>
     <h2>Terrain</h2>
     <div class="plist" id="plist"></div>
     <h2>Cartography</h2>
-    <div class="control"><label>Sun azimuth <strong id="azv"></strong></label><input type="range" id="az" min="0" max="360" step="1" value="315"></div>
-    <div class="control"><label>Sun altitude <strong id="altv"></strong></label><input type="range" id="alt" min="10" max="85" step="1" value="42"></div>
-    <div class="control"><label>Contour interval <strong id="civ"></strong></label><input type="range" id="ci" min="0" max="100" step="1" value="50"></div>
-    <div class="control"><label>Vertical exaggeration <strong id="exv"></strong></label><input type="range" id="ex" min="0.3" max="3" step="0.05" value="1"></div>
+    <div class="control"><label for="az">Sun azimuth <strong id="azv"></strong></label><input type="range" id="az" min="0" max="360" step="1" value="315"></div>
+    <div class="control"><label for="alt">Sun altitude <strong id="altv"></strong></label><input type="range" id="alt" min="10" max="85" step="1" value="42"></div>
+    <div class="control"><label for="ci">Contour interval <strong id="civ"></strong></label><input type="range" id="ci" min="0" max="100" step="1" value="50"></div>
+    <div class="control"><label for="ex">Vertical exaggeration <strong id="exv"></strong></label><input type="range" id="ex" min="0.3" max="3" step="0.05" value="1"></div>
     <div class="row2">
-      <div class="control"><label>Seed</label><input type="number" id="seed" value="7" step="1"></div>
+      <div class="control"><label for="seed">Seed</label><input type="number" id="seed" value="7" step="1"></div>
       <div class="control"><label>&nbsp;</label><button class="btn" id="reseed" style="width:100%">New seed</button></div>
     </div>
     <label class="check"><input type="checkbox" id="contours" checked> Contour lines</label>
@@ -104,15 +116,16 @@ _STUDIO_HTML = r"""<!doctype html>
       <div class="hud"><span class="chip" id="chip">SWISS-ALPS</span></div>
       <div class="busy" id="busy">rendering…</div>
     </div>
+    <button class="btn" id="retry" hidden>Preview failed — retry</button>
     <p class="desc" id="desc"></p>
     <div class="panel export">
-      <div class="control"><label>Format</label><select id="fmt"><option>png</option><option>gif</option><option>mp4</option></select></div>
-      <div class="control"><label>Resolution</label><select id="res"><option>960x672</option><option selected>1280x896</option><option>1920x1344</option><option>640x448</option></select></div>
-      <div class="control"><label>Animation</label><select id="anim"><option value="sun">sun sweep</option><option value="flyover">flyover</option></select></div>
-      <div class="control"><label>GIF / MP4 seconds</label><input type="number" id="dur" value="4" min="1" max="20" step="1"></div>
-      <button class="btn primary" id="export">Export</button>
+      <div class="control"><label for="fmt">Format</label><select id="fmt"><option>png</option><option>gif</option><option>mp4</option></select></div>
+      <div class="control"><label for="res">Resolution</label><select id="res"><option>960x672</option><option selected>1280x896</option><option value="1920x1344">1920x1344 (PNG only)</option><option>640x448</option></select></div>
+      <div class="control"><label for="anim">Animation</label><select id="anim"><option value="sun">sun sweep</option><option value="flyover">flyover</option></select></div>
+      <div class="control"><label for="dur">GIF / MP4 seconds</label><input type="number" id="dur" value="4" min="1" max="20" step="1"></div>
+      <button class="btn primary" id="export" disabled>Export</button>
     </div>
-    <div class="status" id="status"></div>
+    <div class="status" id="status" role="status"></div>
   </section>
 </main>
 <script>
@@ -144,21 +157,50 @@ function labels() {
   $("civ").textContent = ciValue();
   $("exv").textContent = Number($("ex").value).toFixed(2) + "×";
 }
-function refresh(small) {
-  labels();
-  const my = ++seq;
-  $("busy").classList.add("on");
+let rendering = false, pending = null;
+function startPreview() {
+  if (rendering || !pending) return;
+  const job = pending;
+  pending = null;
+  rendering = true;
   const img = new Image();
-  img.onload = () => { if (my === seq) { $("view").src = img.src; if (!small) $("busy").classList.remove("on"); } };
-  img.onerror = () => { $("busy").classList.remove("on"); $("status").textContent = "preview failed"; };
-  img.src = "/api/frame?" + params(small).toString() + "&_=" + my;
+  function finish(ok) {
+    rendering = false;
+    if (!pending) {
+      if (ok) {
+        img.id = "view";
+        img.alt = job.title;
+        img.onload = img.onerror = null;
+        $("view").replaceWith(img);
+      }
+      if (!job.small) {
+        $("busy").classList.remove("on");
+        $("retry").hidden = ok;
+      }
+    }
+    startPreview();
+  }
+  img.onload = () => finish(true);
+  img.onerror = () => finish(false);
+  img.src = job.src;
+}
+function refresh(small) {
+  clearTimeout(timer);
+  labels();
+  $("busy").classList.add("on");
+  $("retry").hidden = true;
+  pending = {
+    small,
+    title: preset + " shaded relief",
+    src: "/api/frame?" + params(small).toString() + "&_=" + (++seq)
+  };
+  startPreview();
 }
 function schedule() {
-  labels();
-  clearTimeout(timer);
   refresh(true);
   timer = setTimeout(() => refresh(false), 350);
 }
+$("retry").onclick = () => refresh(false);
 function selectPreset(name) {
   preset = name;
   const p = meta.presets.find(p => p.name === name);
@@ -170,7 +212,9 @@ function selectPreset(name) {
   refresh(false);
 }
 async function boot() {
-  meta = await (await fetch("/api/meta")).json();
+  const response = await fetch("/api/meta");
+  if (!response.ok) throw new Error("Could not load the preset list.");
+  meta = await response.json();
   const list = $("plist");
   meta.presets.forEach((p, i) => {
     const b = document.createElement("button");
@@ -183,6 +227,7 @@ async function boot() {
   ["seed", "contours", "furniture"].forEach(id => $(id).addEventListener("change", () => refresh(false)));
   $("reseed").onclick = () => { $("seed").value = Math.floor(Math.random() * 100000); refresh(false); };
   selectPreset(preset);
+  $("export").disabled = false;
 }
 $("export").onclick = async () => {
   const btn = $("export"); btn.disabled = true;
@@ -196,7 +241,8 @@ $("export").onclick = async () => {
     const blob = await res.blob();
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = "reliefmap-" + preset + "." + body.format;
+    a.download = "reliefmap-" + body.preset + "." + body.format;
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
     a.click();
     $("status").textContent = "exported " + a.download;
   } catch (e) {
@@ -204,7 +250,7 @@ $("export").onclick = async () => {
   }
   btn.disabled = false;
 };
-boot();
+boot().catch(() => { $("status").textContent = "Could not load the preset list. Reload to try again."; });
 </script>
 </body>
 </html>
@@ -223,7 +269,23 @@ def _float(q: dict, key: str) -> float | None:
     v = v[0] if isinstance(v, list) else v
     if v in ("", "null", "None"):
         return None
-    return float(v)
+    value = float(v)
+    if not math.isfinite(value):
+        raise ValueError(f"{key} must be finite")
+    return value
+
+
+def _seed(q: dict) -> int | None:
+    raw = _one(q, "seed", "").strip()
+    if raw in ("", "null", "None"):
+        return None
+    # Avoid routing integer seeds through a float, which loses bits above 2**53.
+    if raw.removeprefix("+").removeprefix("-").isdecimal():
+        return int(raw)
+    value = _float(q, "seed")
+    if value is None or not value.is_integer():
+        raise ValueError("seed must be an integer")
+    return int(value)
 
 
 def parse_request(q: dict) -> tuple[str, RenderOptions, dict]:
@@ -235,9 +297,8 @@ def parse_request(q: dict) -> tuple[str, RenderOptions, dict]:
     alt = _float(q, "altitude")
     ci = _float(q, "contour")
     ex = _float(q, "exaggeration")
-    seed = _float(q, "seed")
     options = RenderOptions(
-        seed=int(seed) if seed is not None else None,
+        seed=_seed(q),
         sun_azimuth=None if az is None else az % 360.0,
         sun_altitude=None if alt is None else max(5.0, min(alt, 89.0)),
         contour_interval=None if ci is None else max(ci, 1e-3),
@@ -245,10 +306,12 @@ def parse_request(q: dict) -> tuple[str, RenderOptions, dict]:
         show_contours=_one(q, "contours", "1") != "0",
         furniture=_one(q, "furniture", "1") != "0",
     )
+    duration = _float(q, "duration")
+    fps = _float(q, "fps")
     settings = {
         "small": _one(q, "small", "0") == "1",
-        "duration": max(0.5, min(_float(q, "duration") or 4.0, 20.0)),
-        "fps": max(1.0, min(_float(q, "fps") or 12.0, 30.0)),
+        "duration": 4.0 if duration is None else duration,
+        "fps": 12.0 if fps is None else fps,
         "animation": _one(q, "animation", "sun"),
     }
     return preset, options, settings
@@ -272,29 +335,21 @@ def meta() -> dict:
     }
 
 
-_DEM_CACHE: OrderedDict[tuple, np.ndarray] = OrderedDict()
-_CACHE_LIMIT = 12
-
-
-def _cached_dem(preset: str, seed: int | None, w: int, h: int) -> np.ndarray:
-    key = (preset, seed, w, h)
-    if key in _DEM_CACHE:
-        _DEM_CACHE.move_to_end(key)
-        return _DEM_CACHE[key]
-    dem = MapScene(preset, width=w, height=h, options=RenderOptions(seed=seed)).dem
-    _DEM_CACHE[key] = dem
-    while len(_DEM_CACHE) > _CACHE_LIMIT:
-        _DEM_CACHE.popitem(last=False)
-    return dem
+@lru_cache(maxsize=12)
+def _cached_scene(preset: str, seed: int, width: int, height: int) -> MapScene:
+    """Cache only built-in terrain, independent of lighting and decoration."""
+    scene = MapScene(preset, width=width, height=height, options=RenderOptions(seed=seed))
+    scene.dem.setflags(write=False)
+    return scene
 
 
 def render_preview_png(q: dict) -> bytes:
     preset, options, s = parse_request(q)
     w, h = (450, 315) if s["small"] else (PREVIEW_W, PREVIEW_H)
-    scene = MapScene(preset, width=w, height=h, options=options)
-    scene.dem = _cached_dem(preset, options.seed, w, h)
+    seed = PRESETS[preset].seed if options.seed is None else options.seed
+    scene = _cached_scene(preset, seed, w, h)
     buf = io.BytesIO()
-    Image.fromarray(scene.still()).save(buf, "PNG")
+    Image.fromarray(scene.frame(options)).save(buf, "PNG")
     return buf.getvalue()
 
 
@@ -307,10 +362,15 @@ def export_bytes(body: dict) -> tuple[bytes, str, str]:
     if len(res) != 2:
         raise ValueError("resolution must look like 1280x896")
     width, height = int(res[0]), int(res[1])
-    if fmt != "png":
-        width, height = min(width, 1280), min(height, 1280)
+    if fmt != "png" and max(width, height) > 1280:
+        raise ValueError("Studio animation resolution cannot exceed 1280 on either side")
     q = {k: str(v) for k, v in body.items()}
     preset, options, s = parse_request(q)
+    if fmt != "png":
+        if not 0.5 <= s["duration"] <= 20:
+            raise ValueError("Studio animation duration must be between 0.5 and 20 seconds")
+        if not 1 <= s["fps"] <= 30:
+            raise ValueError("Studio animation fps must be between 1 and 30")
     with tempfile.TemporaryDirectory(prefix="reliefmap-studio-") as tmp:
         out = Path(tmp) / f"reliefmap-{preset}.{fmt}"
         render_to_file(out, preset, fmt=fmt, width=width, height=height, duration=s["duration"],

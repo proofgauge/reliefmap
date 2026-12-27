@@ -30,11 +30,12 @@ def hillshade(
     altitude: float = 45.0,
 ) -> np.ndarray:
     """Lambertian hillshade in [0, 1]; azimuth is the compass direction the sun shines from."""
-    slope = np.arctan(np.hypot(dzdx, dzdy))
-    aspect = np.arctan2(dzdy, -dzdx)
-    zen = np.radians(90.0 - altitude)
-    az = np.radians(360.0 - azimuth + 90.0)
-    hs = np.cos(zen) * np.cos(slope) + np.sin(zen) * np.sin(slope) * np.cos(az - aspect)
+    # In east, north, up coordinates the upward surface normal is (-dx, -dy, 1).
+    # Compass azimuth increases clockwise from north.
+    az = np.radians(azimuth)
+    alt = np.radians(altitude)
+    along_light = dzdx * np.sin(az) + dzdy * np.cos(az)
+    hs = (np.sin(alt) - np.cos(alt) * along_light) / np.hypot(1.0, np.hypot(dzdx, dzdy))
     return np.clip(hs, 0.0, 1.0)
 
 
@@ -96,12 +97,14 @@ def contour_lines(
     """Anti-aliased contour coverage masks (minor, major) using screen-space distance."""
     gy, gx = np.gradient(h)
     grad = np.hypot(gx, gy)
+    # A level plateau at an exact contour height contains no crossing.
+    sloping = grad > 1e-9
     grad = np.maximum(grad, 1e-9)
 
     def coverage(step: float, width: float) -> np.ndarray:
         f = h / step
         d = np.abs(f - np.round(f)) * step / grad  # distance to nearest contour in pixels
-        return np.clip((width * 0.5 + softness * 0.5 - d) / softness, 0.0, 1.0)
+        return np.clip((width * 0.5 + softness * 0.5 - d) / softness, 0.0, 1.0) * sloping
 
     major = coverage(interval * major_every, major_width)
     minor = coverage(interval, minor_width) * (1.0 - major)

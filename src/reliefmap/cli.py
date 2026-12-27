@@ -29,13 +29,15 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("render", help="render a still map (PNG) or a sun-sweep / flyover animation (GIF/MP4)")
     r.add_argument("-p", "--preset", default="swiss-alps", help=f"one of: {', '.join(PRESET_NAMES)}")
     r.add_argument("--dem", default=None, help="custom heightfield (.npy, ESRI ASCII .asc or GeoTIFF .tif)")
-    r.add_argument("-o", "--output", default="relief.png", help="output path (.png, .gif or .mp4)")
-    r.add_argument("-f", "--format", choices=("png", "gif", "mp4"), help="override format from extension")
+    r.add_argument("-o", "--output", help="output path (default: relief.png or relief.<format>)")
+    r.add_argument("-f", "--format", choices=("png", "gif", "mp4"), help="set the output format (must match a recognized extension)")
     r.add_argument("--seed", type=int, default=None, help="terrain seed (default: preset seed)")
     r.add_argument("--sun-azimuth", type=float, default=None, help="direction the sun shines from, degrees clockwise from north")
     r.add_argument("--sun-altitude", type=float, default=None, help="sun altitude above the horizon, degrees")
     r.add_argument("--contour-interval", type=float, default=None, help="minor contour interval in metres")
     r.add_argument("--exaggeration", type=float, default=None, help="vertical exaggeration multiplier (default 1.0)")
+    r.add_argument("--transparent-nodata", action="store_true",
+                   help="hide missing DEM cells in a transparent PNG overlay")
     r.add_argument("--no-contours", action="store_true", help="hide contour lines")
     r.add_argument("--no-furniture", action="store_true", help="hide neatline, title cartouche, north arrow and legend")
     r.add_argument("--animation", choices=("sun", "flyover"), default="sun", help="animation style for GIF/MP4")
@@ -58,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser("dem", help="export a preset's raw heightfield as .npy")
     d.add_argument("-p", "--preset", default="swiss-alps")
-    d.add_argument("-o", "--output", default="dem.npy")
+    d.add_argument("-o", "--output", default="dem.npy", help="output must have the .npy extension")
     d.add_argument("--seed", type=int, default=None)
     d.add_argument("--resolution", type=parse_resolution, default=(1280, 896))
 
@@ -99,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(file=sys.stderr)
 
             report = render_to_file(
-                args.output,
+                args.output if args.output is not None else f"relief.{args.format or 'png'}",
                 args.preset,
                 fmt=args.format,
                 width=w,
@@ -109,16 +111,25 @@ def main(argv: list[str] | None = None) -> int:
                 animation=args.animation,
                 sweep=args.sweep,
                 dem=args.dem,
+                transparent_nodata=args.transparent_nodata,
                 progress=progress if args.progress else None,
                 **render_options(args),
             )
             if args.json:
                 print(json.dumps(report, indent=2))
             else:
+                if args.transparent_nodata:
+                    print(f"reliefmap: {report['transparent_pixels']} transparent pixels", file=sys.stderr)
+                elif "dem" in report and report["dem"]["filled_samples"]:
+                    count = report["dem"]["filled_samples"]
+                    print(f"reliefmap: filled {count} missing samples with the median", file=sys.stderr)
                 plural = "s" if report["frames"] != 1 else ""
+                timing = ""
+                if "duration" in report:
+                    timing = f", {report['duration']:.6g} s at {report['fps']:.6g} fps"
                 print(
                     f"reliefmap: {report['preset']} -> {report['output']} "
-                    f"({report['format']}, {report['frames']} frame{plural}, {report['resolution']})"
+                    f"({report['format']}, {report['frames']} frame{plural}, {report['resolution']}{timing})"
                 )
             return 0
         if args.command == "sheet":
@@ -137,13 +148,20 @@ def main(argv: list[str] | None = None) -> int:
 
             import numpy as np
 
+            from reliefmap._output import staged_output
+            from reliefmap.export import check_size
             from reliefmap.render import generate_dem
 
             p = get_preset(args.preset)
             w, h = args.resolution
             out = Path(args.output)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            np.save(out, generate_dem(p, w, h, args.seed).astype(np.float32))
+            if out.suffix.lower() != ".npy":
+                raise ValueError("DEM output requires an explicit .npy extension")
+            check_size(w, h, minimum=2)
+            # A stream keeps NumPy from appending an unexpected second suffix.
+            with staged_output(out, ".npy") as staged, staged.open("wb") as stream:
+                heights = generate_dem(p, w, h, args.seed).astype(np.float32)
+                np.save(stream, heights, allow_pickle=False)
             print(f"reliefmap: DEM {p.name} -> {out} ({w}x{h})")
             return 0
         if args.command == "list":
@@ -151,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
                 p = PRESETS[name]
                 print(f"  {name:<18} {p.description}")
             return 0
-    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+    except (ValueError, OSError, EOFError, RuntimeError) as exc:
         print(f"reliefmap: error: {exc}", file=sys.stderr)
         return 2
     return 1
