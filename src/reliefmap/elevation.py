@@ -25,6 +25,8 @@ def read_grid(source: str | Path | np.ndarray) -> ElevationGrid:
         path = Path(source)
         if not path.exists():
             raise FileNotFoundError(f"DEM not found: {path}")
+        if not path.is_file():
+            raise ValueError(f"DEM input must be a regular file: {path}")
         suffix = path.suffix.lower()
         if suffix == ".npy":
             with path.open("rb") as stream:
@@ -74,7 +76,14 @@ def _read_tiff(path: Path) -> tuple[np.ndarray, float | None]:
         if image.tag_v2.get(262, 1) != 1:
             raise ValueError("expected a grayscale TIFF with unmodified sample values")
         tag = image.tag_v2.get(42113)  # GDAL_NODATA
+        # Pillow decodes both signed and unsigned 32-bit TIFF samples in
+        # signed I mode. Honor SampleFormat (unsigned by default) before
+        # comparing a GDAL marker such as UINT32_MAX or computing the range.
+        bits = image.tag_v2.get(258)
+        sample_format = image.tag_v2.get(339, (1,))
         raw = np.asarray(image)
+        if bits in (32, (32,)) and sample_format in (1, (1,)) and raw.dtype.kind == "i":
+            raw = raw.astype(np.uint32)
         if tag is None:
             return raw, None
         try:

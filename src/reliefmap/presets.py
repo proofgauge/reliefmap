@@ -85,7 +85,10 @@ def _carve_drainage(
 
 
 def gen_swiss_alps(width: int, height: int, seed: int) -> np.ndarray:
+    # Before the domain warp the input axes are separable. Let Perlin
+    # broadcast them and compute each lattice coordinate only once.
     uu, vv, _, _ = grid(width, height)
+    uu, vv = uu[:1, :], vv[:, :1]
     wx = fbm(uu * 1.1 + 3.0, vv * 1.1, seed + 11, octaves=4) * 0.45
     wy = fbm(uu * 1.1, vv * 1.1 + 7.0, seed + 23, octaves=4) * 0.45
     x = (uu + wx) * 2.2

@@ -120,7 +120,7 @@ _STUDIO_HTML = r"""<!doctype html>
     <p class="desc" id="desc"></p>
     <div class="panel export">
       <div class="control"><label for="fmt">Format</label><select id="fmt"><option>png</option><option>gif</option><option>mp4</option></select></div>
-      <div class="control"><label for="res">Resolution</label><select id="res"><option>960x672</option><option selected>1280x896</option><option>1920x1344</option><option>640x448</option></select></div>
+      <div class="control"><label for="res">Resolution</label><select id="res"><option>960x672</option><option selected>1280x896</option><option value="1920x1344">1920x1344 (PNG only)</option><option>640x448</option></select></div>
       <div class="control"><label for="anim">Animation</label><select id="anim"><option value="sun">sun sweep</option><option value="flyover">flyover</option></select></div>
       <div class="control"><label for="dur">GIF / MP4 seconds</label><input type="number" id="dur" value="4" min="1" max="20" step="1"></div>
       <button class="btn primary" id="export" disabled>Export</button>
@@ -306,10 +306,12 @@ def parse_request(q: dict) -> tuple[str, RenderOptions, dict]:
         show_contours=_one(q, "contours", "1") != "0",
         furniture=_one(q, "furniture", "1") != "0",
     )
+    duration = _float(q, "duration")
+    fps = _float(q, "fps")
     settings = {
         "small": _one(q, "small", "0") == "1",
-        "duration": max(0.5, min(_float(q, "duration") or 4.0, 20.0)),
-        "fps": max(1.0, min(_float(q, "fps") or 12.0, 30.0)),
+        "duration": 4.0 if duration is None else duration,
+        "fps": 12.0 if fps is None else fps,
         "animation": _one(q, "animation", "sun"),
     }
     return preset, options, settings
@@ -360,10 +362,15 @@ def export_bytes(body: dict) -> tuple[bytes, str, str]:
     if len(res) != 2:
         raise ValueError("resolution must look like 1280x896")
     width, height = int(res[0]), int(res[1])
-    if fmt != "png":
-        width, height = min(width, 1280), min(height, 1280)
+    if fmt != "png" and max(width, height) > 1280:
+        raise ValueError("Studio animation resolution cannot exceed 1280 on either side")
     q = {k: str(v) for k, v in body.items()}
     preset, options, s = parse_request(q)
+    if fmt != "png":
+        if not 0.5 <= s["duration"] <= 20:
+            raise ValueError("Studio animation duration must be between 0.5 and 20 seconds")
+        if not 1 <= s["fps"] <= 30:
+            raise ValueError("Studio animation fps must be between 1 and 30")
     with tempfile.TemporaryDirectory(prefix="reliefmap-studio-") as tmp:
         out = Path(tmp) / f"reliefmap-{preset}.{fmt}"
         render_to_file(out, preset, fmt=fmt, width=width, height=height, duration=s["duration"],

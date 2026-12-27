@@ -38,15 +38,18 @@ def perlin(x: np.ndarray, y: np.ndarray, seed: int = 0) -> np.ndarray:
     u = _fade(xf)
     v = _fade(yf)
 
-    def grad(h: np.ndarray, dx: np.ndarray, dy: np.ndarray) -> np.ndarray:
-        h = h & 7
-        ang = h * (np.pi / 4.0)
-        return np.cos(ang) * dx + np.sin(ang) * dy
+    # The second permutation has just 512 entries. Their gradient
+    # directions depend on the seed, independently of the output size.
+    angles = (p & 7) * (np.pi / 4.0)
+    cosines, sines = np.cos(angles), np.sin(angles)
 
-    aa = p[p[xi] + yi]
-    ab = p[p[xi] + yi + 1]
-    ba = p[p[xi + 1] + yi]
-    bb = p[p[xi + 1] + yi + 1]
+    def grad(index: np.ndarray, dx: np.ndarray, dy: np.ndarray) -> np.ndarray:
+        return cosines[index] * dx + sines[index] * dy
+
+    aa = p[xi] + yi
+    ab = aa + 1
+    ba = p[xi + 1] + yi
+    bb = ba + 1
     x1 = grad(aa, xf, yf) * (1 - u) + grad(ba, xf - 1, yf) * u
     x2 = grad(ab, xf, yf - 1) * (1 - u) + grad(bb, xf - 1, yf - 1) * u
     return x1 * (1 - v) + x2 * v

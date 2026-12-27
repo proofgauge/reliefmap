@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import tempfile
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import replace
@@ -13,6 +12,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from reliefmap._output import staged_output
 from reliefmap.elevation import read_grid
 from reliefmap.presets import ReliefPreset, get_preset
 from reliefmap.render import (
@@ -28,6 +28,7 @@ from reliefmap.render import (
 
 FORMATS = ("png", "gif", "mp4")
 ANIMATIONS = ("sun", "flyover")
+_FORMATS_BY_SUFFIX = {".png": "png", ".gif": "gif", ".mp4": "mp4", ".m4v": "mp4", ".mov": "mp4"}
 
 
 def ffmpeg_available() -> bool:
@@ -40,23 +41,24 @@ def _require_ffmpeg() -> None:
 
 
 def infer_format(output: str | Path, fmt: str | None = None) -> str:
+    ext = Path(output).suffix.lower()
+    inferred = _FORMATS_BY_SUFFIX.get(ext)
     if fmt:
         if fmt not in FORMATS:
             raise ValueError(f"unknown format {fmt!r}; choose from {', '.join(FORMATS)}")
+        if ext in {".npy", ".asc", ".txt", ".grd", ".tif", ".tiff"}:
+            raise ValueError(f"refusing to overwrite a DEM extension ({ext}) with a render")
+        if inferred and fmt != inferred:
+            raise ValueError(f"format {fmt!r} conflicts with the {ext} output extension")
         return fmt
-    ext = Path(output).suffix.lower()
-    if ext == ".png":
-        return "png"
-    if ext == ".gif":
-        return "gif"
-    if ext in (".mp4", ".m4v", ".mov"):
-        return "mp4"
-    raise ValueError(f"cannot infer format from {output!r}; pass --format png|gif|mp4")
+    if not inferred:
+        raise ValueError(f"cannot infer format from {output!r}; pass --format png|gif|mp4")
+    return inferred
 
 
-def check_size(width: int, height: int) -> None:
-    if width < 16 or height < 16 or width > 7680 or height > 4320:
-        raise ValueError("resolution must be between 16x16 and 7680x4320")
+def check_size(width: int, height: int, *, minimum: int = 16) -> None:
+    if width < minimum or height < minimum or width > 7680 or height > 4320:
+        raise ValueError(f"resolution must be between {minimum}x{minimum} and 7680x4320")
 
 
 def resolve_dem(dem: str | Path | np.ndarray | None) -> np.ndarray | None:
@@ -155,20 +157,30 @@ def render_still(
 def _encode_mp4(seq_dir: Path, out: Path, fps: float) -> None:
     _require_ffmpeg()
     cmd = [
-        "ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", str(seq_dir / "frame_%05d.png"),
+        "ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", "frame_%05d.png",
         "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p",
-        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-movflags", "+faststart", "-f", "mp4", str(out),
+        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-movflags", "+faststart", "-f", "mp4", str(out.resolve()),
     ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    subprocess.run(cmd, cwd=seq_dir, check=True, capture_output=True)
+
+
+def _gif_ticks(frames: int, fps: float) -> int:
+    # GIF timestamps have a 1/100 s time base. Round the whole elapsed
+    # interval, including ties upwards, just as FFmpeg rounds each timestamp.
+    return int(frames * 100 / fps + 0.5)
 
 
 def _encode_gif(seq_dir: Path, out: Path, fps: float) -> None:
     _require_ffmpeg()
+    # The muxer normally copies the penultimate delay, which can shift the
+    # end of a loop by a tick even when every earlier timestamp is correct.
+    frames = sum(1 for _ in seq_dir.glob("frame_*.png"))
+    final_delay = _gif_ticks(frames, fps) - _gif_ticks(frames - 1, fps)
     vf = ("split[a][b];[a]palettegen=max_colors=256:stats_mode=diff[p];"
           "[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle")
-    cmd = ["ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", str(seq_dir / "frame_%05d.png"),
-           "-vf", vf, "-loop", "0", "-f", "gif", str(out)]
-    subprocess.run(cmd, check=True, capture_output=True)
+    cmd = ["ffmpeg", "-v", "error", "-y", "-framerate", f"{fps}", "-i", "frame_%05d.png",
+           "-vf", vf, "-loop", "0", "-final_delay", str(final_delay), "-f", "gif", str(out.resolve())]
+    subprocess.run(cmd, cwd=seq_dir, check=True, capture_output=True)
 
 
 def render_to_file(
@@ -192,52 +204,66 @@ def render_to_file(
     kind = infer_format(out, fmt)
     if transparent_nodata and (kind != "png" or dem is None):
         raise ValueError("Transparent NoData requires a custom DEM and PNG output")
-    if isinstance(dem, (str, Path)) and out.exists() and out.samefile(dem):
-        raise ValueError("output must not overwrite the input DEM")
-    out.parent.mkdir(parents=True, exist_ok=True)
+    check_size(width, height)
+    frames = 1
+    if kind != "png":
+        if animation not in ANIMATIONS:
+            raise ValueError(f"unknown animation {animation!r}")
+        if not np.isfinite([duration, fps, sweep, duration * fps]).all():
+            raise ValueError("duration, fps and sweep must be finite")
+        if duration <= 0 or fps <= 0:
+            raise ValueError("duration and fps must be positive")
+        if kind == "gif" and not 100 / 65535 <= fps <= 100:
+            raise ValueError("GIF requires a frame delay of 1 to 65535 centiseconds (at most 100 fps)")
+        frames = max(2, round(duration * fps))
+
     started = time.perf_counter()
     options = RenderOptions(dem=dem, **opts)
-    scene = MapScene(preset, width=width, height=height, options=options)
-    # Publish only a complete render. Keep the staged file on the destination filesystem.
-    with tempfile.TemporaryDirectory(prefix=".reliefmap-", dir=out.parent) as tmp:
-        seq = Path(tmp)
-        staged = seq / f"output.{kind}"
+    source = Path(dem) if isinstance(dem, (str, Path)) else None
+    if isinstance(dem, np.memmap) and dem.filename is not None:
+        source = Path(dem.filename)
+    with staged_output(out, f".{kind}", source) as staged:
+        if kind != "png":
+            _require_ffmpeg()
+        scene = MapScene(preset, width=width, height=height, options=options)
         if kind == "png":
             pixels = scene.still(transparent_nodata=transparent_nodata)
             Image.fromarray(pixels).save(staged, optimize=True)
-            frames = 1
         else:
-            _require_ffmpeg()
-            if not np.isfinite([duration, fps, sweep, duration * fps]).all():
-                raise ValueError("duration, fps and sweep must be finite")
-            if duration <= 0 or fps <= 0:
-                raise ValueError("duration and fps must be positive")
-            n = max(2, int(round(duration * fps)))
-            frames = 0
-            for i, frame in enumerate(scene.animation(n, animation, sweep)):
+            seq = staged.parent
+            for i, frame in enumerate(scene.animation(frames, animation, sweep)):
                 Image.fromarray(frame).save(seq / f"frame_{i:05d}.png", compress_level=1)
-                frames += 1
                 if progress is not None:
-                    progress(frames, n)
+                    progress(i + 1, frames)
             encode = _encode_mp4 if kind == "mp4" else _encode_gif
             try:
                 encode(seq, staged, fps)
             except subprocess.CalledProcessError as error:
                 raise RuntimeError(f"ffmpeg failed to encode {kind} (exit {error.returncode})") from error
-        if not staged.stat().st_size:
-            raise RuntimeError("render produced an empty file")
-        staged.replace(out)
     name = preset if isinstance(preset, str) else preset.name
     if options.dem is not None and isinstance(dem, (str, Path)):
         name = f"{name} (DEM {Path(dem).name})"
+    # yuv420p needs even dimensions. The encoder pads the right and bottom
+    # edges, leaving the original terrain and its aspect ratio untouched.
+    out_width = width + width % 2 if kind == "mp4" else width
+    out_height = height + height % 2 if kind == "mp4" else height
     report = {
         "preset": name,
         "output": str(out),
         "format": kind,
         "frames": frames,
-        "resolution": f"{width}x{height}",
+        "requested_resolution": f"{width}x{height}",
+        "resolution": f"{out_width}x{out_height}",
         "seconds": round(time.perf_counter() - started, 3),
     }
+    if kind != "png":
+        playback = _gif_ticks(frames, fps) / 100 if kind == "gif" else frames / fps
+        report.update(
+            requested_duration=duration,
+            requested_fps=fps,
+            duration=playback,
+            fps=frames / playback,
+        )
     if transparent_nodata:
         report["transparent_pixels"] = int(np.count_nonzero(pixels[..., 3] == 0))
     if scene.grid is not None:

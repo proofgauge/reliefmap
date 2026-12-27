@@ -182,36 +182,44 @@ def add_craters(
 
 def fill_depressions(h: np.ndarray, epsilon: float = 1e-6) -> np.ndarray:
     """Priority-flood depression filling (Barnes et al.) so every cell drains to the border."""
-    import heapq
+    from heapq import heapify, heappop, heappush
 
     h = np.asarray(h, dtype=np.float64)
     hh, w = h.shape
-    filled = h.copy()
-    closed = np.zeros(h.shape, dtype=bool)
-    heap: list[tuple[float, int, int]] = []
-    for y in range(hh):
-        for x in (0, w - 1):
-            if not closed[y, x]:
-                closed[y, x] = True
-                heapq.heappush(heap, (h[y, x], y, x))
-    for x in range(w):
-        for y in (0, hh - 1):
-            if not closed[y, x]:
-                closed[y, x] = True
-                heapq.heappush(heap, (h[y, x], y, x))
-    nb = _NB
-    while heap:
-        z, y, x = heapq.heappop(heap)
-        for dy, dx in nb:
-            ny, nx = y + dy, x + dx
-            if 0 <= ny < hh and 0 <= nx < w and not closed[ny, nx]:
-                closed[ny, nx] = True
-                nz = h[ny, nx]
-                if nz <= z + epsilon:
-                    nz = z + epsilon
-                filled[ny, nx] = nz
-                heapq.heappush(heap, (nz, ny, nx))
-    return filled
+    if min(hh, w) < 3:
+        return h.copy()
+
+    # Retain the float64 grid's promotion rules for NumPy scalar epsilons
+    # when reading Python floats from the memoryview.
+    epsilon = np.asarray(epsilon, dtype=np.result_type(h.dtype, epsilon)).item()
+
+    # A closed one-cell halo removes the eight bounds checks at each pop.
+    # A flat, row-major index keeps precisely the (height, row, column) tie order.
+    stride = w + 2
+    padded = np.zeros((hh + 2, stride), dtype=np.float64)
+    padded[1:-1, 1:-1] = h
+    levels = memoryview(padded.ravel())
+    visited = np.ones(padded.shape, dtype=np.uint8)
+    visited[2:-2, 2:-2] = 0
+    closed = memoryview(visited.ravel())
+    offsets = tuple(dy * stride + dx for dy, dx in _NB)
+    border = [(levels[i], i) for row in (1, hh)
+              for i in range(row * stride + 1, row * stride + w + 1)]
+    border.extend((levels[i], i) for row in range(2, hh)
+                  for i in (row * stride + 1, row * stride + w))
+    heapify(border)
+    while border:
+        height, pos = heappop(border)
+        floor = height + epsilon
+        for delta in offsets:
+            i = pos + delta
+            if not closed[i]:
+                closed[i] = 1
+                value = levels[i]
+                if value <= floor:
+                    levels[i] = value = floor
+                heappush(border, (value, i))
+    return padded[1:-1, 1:-1].copy()
 
 
 def flow_accumulation_mfd(h: np.ndarray, p: float = 1.1) -> np.ndarray:
@@ -221,10 +229,15 @@ def flow_accumulation_mfd(h: np.ndarray, p: float = 1.1) -> np.ndarray:
     n = h.size
     flat = h.ravel()
     rows, cols = np.divmod(np.arange(n), w)
-    weights = []
-    idxs = []
+    order = np.argsort(-flat, kind="stable")
+    rank = np.empty(n, dtype=np.intp)
+    rank[order] = np.arange(n)
+    # first[j] gives the earliest downstream rank that can receive from j.
+    first = np.full(n, n, dtype=np.intp)
+    weights = np.empty((len(_NB), n), dtype=np.result_type(h.dtype, p))
+    idxs = np.empty(weights.shape, dtype=np.intp)
     total = np.zeros(n)
-    for dy, dx in _NB:
+    for k, (dy, dx) in enumerate(_NB):
         rr = rows + dy
         cc = cols + dx
         valid = (rr >= 0) & (rr < hh) & (cc >= 0) & (cc < w)
@@ -232,18 +245,33 @@ def flow_accumulation_mfd(h: np.ndarray, p: float = 1.1) -> np.ndarray:
         dist = np.hypot(dy, dx)
         drop = np.where(valid, (flat - flat[idx]) / dist, 0.0)
         wgt = np.clip(drop, 0.0, None) ** p
-        weights.append(wgt)
-        idxs.append(idx)
+        weights[k] = wgt
+        idxs[k] = idx
         total += wgt
+        np.minimum(first, rank[idx], out=first, where=wgt > 0)
+    weights /= np.maximum(total, 1e-30)
+    # Stop each batch just before the first cell any remaining flow can
+    # reach. All sources in that batch are independent. Unbuffered add.at
+    # still sends contributions in stable elevation and neighbour order.
+    limit = np.minimum.accumulate(first[order][::-1])[::-1]
     acc = np.ones(n)
-    order = np.argsort(-flat, kind="stable")
-    wl = [wgt / np.maximum(total, 1e-30) for wgt in weights]
-    for j in order:
-        a = acc[j]
-        if total[j] <= 0:
+    start = 0
+    while start < n:
+        # Limit the size of the temporary gathers on very broad, flat basins.
+        stop = min(start + 4096, int(limit[start]))
+        if stop <= start + 1:
+            # Long chains can require a single sender at a time.
+            j = order[start]
+            amount = acc[j]
+            for k in range(len(_NB)):
+                if weights[k, j] > 0:
+                    acc[idxs[k, j]] += amount * weights[k, j]
+            start += 1
             continue
-        for k in range(8):
-            wk = wl[k][j]
-            if wk > 0:
-                acc[idxs[k][j]] += a * wk
+        source = order[start:stop]
+        target = idxs[:, source].T
+        share = weights[:, source].T
+        sent = acc[source, None] * np.where(share > 0, share, 0.0)
+        np.add.at(acc, target.ravel(), sent.ravel())
+        start = stop
     return acc.reshape(hh, w)
